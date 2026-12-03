@@ -109,3 +109,221 @@ shape rather than the five separate outputs our README asked for, and we will ad
 Please do let me know if you have any additional questions or concerns.
 
 Best, Tom
+
+
+
+
+
+
+
+Three versions of the pipeline
+
+All three do the same job: pull, scan, and push to ACR only if the scan passes. They differ in how you plug them in.
+
+Version	Use it when
+1. Standalone	You're starting fresh and want one file that does everything
+2. Reusable template	You already have a pipeline and want to add "scan and push" as a step
+3. Generic scanner template	You want to swap Trivy for another tool (Grype, Snyk, etc.) without rewriting the pipeline
+Version 1: Standalone pipeline
+
+Save as azure-pipelines.yml. This is the earlier script, plus a saved scan report.
+
+yaml
+trigger: none
+
+pool:
+  vmImage: ubuntu-latest
+
+variables:
+  sourceImage: 'docker.io/library/nginx'
+  imageTag: '1.27-alpine'
+  acrName: 'myregistry'
+  targetRepo: 'nginx'
+  azureServiceConnection: 'my-azure-service-connection'
+
+steps:
+  - script: docker pull $(sourceImage):$(imageTag)
+    displayName: Pull image
+
+  - script: |
+      curl -sfL https://raw.githubusercontent.com/aquasecurity/trivy/main/contrib/install.sh | sudo sh -s -- -b /usr/local/bin
+      trivy --version
+    displayName: Install Trivy
+
+  # Saves a full report (all severities) but never fails the pipeline
+  - script: |
+      trivy image --format json --output $(Build.ArtifactStagingDirectory)/trivy-report.json $(sourceImage):$(imageTag)
+    displayName: Generate scan report
+
+  - task: PublishBuildArtifacts@1
+    displayName: Save report
+    condition: always()
+    inputs:
+      PathtoPublish: $(Build.ArtifactStagingDirectory)/trivy-report.json
+      ArtifactName: trivy-report
+
+  # This is the gate: fails the pipeline on HIGH/CRITICAL
+  - script: |
+      trivy image --severity HIGH,CRITICAL --ignore-unfixed --exit-code 1 $(sourceImage):$(imageTag)
+    displayName: Scan gate (fails on HIGH/CRITICAL)
+
+  - task: AzureCLI@2
+    displayName: Push to ACR
+    inputs:
+      azureSubscription: $(azureServiceConnection)
+      scriptType: bash
+      scriptLocation: inlineScript
+      inlineScript: |
+        az acr login --name $(acrName)
+        docker tag $(sourceImage):$(imageTag) $(acrName).azurecr.io/$(targetRepo):$(imageTag)
+        docker push $(acrName).azurecr.io/$(targetRepo):$(imageTag)
+Version 2: Reusable template for an existing pipeline
+
+Here the scan-and-push logic lives in its own file. Your existing pipeline just calls it and tells it which image to use.
+
+File 1: templates/scan-and-push-trivy.yml (put it in your repo)
+
+yaml
+parameters:
+  - name: sourceImage        # full name with tag, e.g. docker.io/library/nginx:1.27-alpine
+    type: string
+  - name: acrName
+    type: string
+  - name: targetRepo
+    type: string
+  - name: targetTag
+    type: string
+  - name: azureServiceConnection
+    type: string
+  - name: severity
+    type: string
+    default: 'HIGH,CRITICAL'
+
+steps:
+  - script: docker pull ${{ parameters.sourceImage }}
+    displayName: Pull image
+
+  - script: |
+      curl -sfL https://raw.githubusercontent.com/aquasecurity/trivy/main/contrib/install.sh | sudo sh -s -- -b /usr/local/bin
+    displayName: Install Trivy
+
+  - script: |
+      trivy image --severity ${{ parameters.severity }} --ignore-unfixed --exit-code 1 ${{ parameters.sourceImage }}
+    displayName: Trivy scan gate
+
+  - task: AzureCLI@2
+    displayName: Push to ACR
+    inputs:
+      azureSubscription: ${{ parameters.azureServiceConnection }}
+      scriptType: bash
+      scriptLocation: inlineScript
+      inlineScript: |
+        az acr login --name ${{ parameters.acrName }}
+        docker tag ${{ parameters.sourceImage }} ${{ parameters.acrName }}.azurecr.io/${{ parameters.targetRepo }}:${{ parameters.targetTag }}
+        docker push ${{ parameters.acrName }}.azurecr.io/${{ parameters.targetRepo }}:${{ parameters.targetTag }}
+
+File 2: your existing pipeline (add this where you want the step to run)
+
+yaml
+steps:
+  # ... your existing steps ...
+
+  - template: templates/scan-and-push-trivy.yml
+    parameters:
+      sourceImage: 'docker.io/library/nginx:1.27-alpine'
+      acrName: 'myregistry'
+      targetRepo: 'nginx'
+      targetTag: '1.27-alpine'
+      azureServiceConnection: 'my-azure-service-connection'
+
+  # ... your existing steps ...
+
+If your existing pipeline gets the image name from somewhere else (a variable, or another pipeline's output), pass that in sourceImage, for example sourceImage: $(myImageVariable).
+
+If the image comes from a private registry instead of public Docker Hub, add a login step before the template, using the Docker@2 task with command: login and your registry's service connection.
+
+Version 3: Generic template (any scanning tool)
+
+The template doesn't know about any specific tool. You tell it how to install the scanner and what command to run. The only rule: the scan command must exit with a non-zero code when it finds problems. That is what stops the pipeline before the push.
+
+File 1: templates/scan-and-push-generic.yml
+
+yaml
+parameters:
+  - name: sourceImage
+    type: string
+  - name: acrName
+    type: string
+  - name: targetRepo
+    type: string
+  - name: targetTag
+    type: string
+  - name: azureServiceConnection
+    type: string
+  - name: scannerName          # just a label shown in the pipeline logs
+    type: string
+    default: 'scanner'
+  - name: scannerInstall       # command to install the tool (leave empty if not needed)
+    type: string
+    default: ''
+  - name: scannerCommand       # the scan command; use $IMAGE for the image name
+    type: string
+
+steps:
+  - script: docker pull ${{ parameters.sourceImage }}
+    displayName: Pull image
+
+  - ${{ if ne(parameters.scannerInstall, '') }}:
+    - script: ${{ parameters.scannerInstall }}
+      displayName: Install ${{ parameters.scannerName }}
+
+  - script: ${{ parameters.scannerCommand }}
+    displayName: Scan with ${{ parameters.scannerName }}
+    env:
+      IMAGE: ${{ parameters.sourceImage }}
+
+  - task: AzureCLI@2
+    displayName: Push to ACR
+    inputs:
+      azureSubscription: ${{ parameters.azureServiceConnection }}
+      scriptType: bash
+      scriptLocation: inlineScript
+      inlineScript: |
+        az acr login --name ${{ parameters.acrName }}
+        docker tag ${{ parameters.sourceImage }} ${{ parameters.acrName }}.azurecr.io/${{ parameters.targetRepo }}:${{ parameters.targetTag }}
+        docker push ${{ parameters.acrName }}.azurecr.io/${{ parameters.targetRepo }}:${{ parameters.targetTag }}
+
+File 2: pipeline using it with Trivy
+
+yaml
+trigger: none
+pool:
+  vmImage: ubuntu-latest
+
+steps:
+  - template: templates/scan-and-push-generic.yml
+    parameters:
+      sourceImage: 'docker.io/library/nginx:1.27-alpine'
+      acrName: 'myregistry'
+      targetRepo: 'nginx'
+      targetTag: '1.27-alpine'
+      azureServiceConnection: 'my-azure-service-connection'
+      scannerName: 'Trivy'
+      scannerInstall: 'curl -sfL https://raw.githubusercontent.com/aquasecurity/trivy/main/contrib/install.sh | sudo sh -s -- -b /usr/local/bin'
+      scannerCommand: 'trivy image --severity HIGH,CRITICAL --ignore-unfixed --exit-code 1 $IMAGE'
+
+Same pipeline, but with Grype: only the last three lines change:
+
+yaml
+      scannerName: 'Grype'
+      scannerInstall: 'curl -sSfL https://raw.githubusercontent.com/anchore/grype/main/install.sh | sudo sh -s -- -b /usr/local/bin'
+      scannerCommand: 'grype $IMAGE --fail-on high'
+
+Snyk works too, but needs an account token stored as a secret pipeline variable:
+
+yaml
+      scannerName: 'Snyk'
+      scannerInstall: 'npm install -g snyk'
+      scannerCommand: 'snyk container test $IMAGE --severity-threshold=high'
+
+Add SNYK_TOKEN as a secret variable and map it into the scan step's env, since the template above doesn't pass it automatically. I can add that option if you go this route.
